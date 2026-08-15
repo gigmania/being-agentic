@@ -5,8 +5,10 @@ software-engineering workflows.
 
 ## Projects
 
-- [Agent Engineering Team](agent-engineering-team/README.md) — a Codex plugin,
-  custom-agent team, workflow playbooks, templates, and validation tooling.
+- [Codex projects](codex/README.md)
+  - [Agent Engineering Team](codex/agent-engineering-team/README.md) — a Codex
+    plugin, custom-agent team, workflow playbooks, templates, and validation
+    tooling.
 
 Each project keeps its implementation, documentation, and verification commands
 inside its own directory.
