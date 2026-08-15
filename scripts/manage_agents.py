@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
 from datetime import datetime, timezone
 
@@ -20,6 +23,9 @@ SOURCE_DIR = REPO_ROOT / "custom-agents"
 VERSION_FILE = REPO_ROOT / "VERSION"
 RECORD_NAME = ".agent-engineering-team-install.json"
 BACKUP_DIR_NAME = "agent-engineering-team-backups"
+LOCK_NAME = ".agent-engineering-team.lock"
+AGENT_FILE_PATTERN = re.compile(r"^aet-[a-z0-9]+(?:-[a-z0-9]+)*\.toml$")
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 def digest_bytes(data: bytes) -> str:
@@ -30,13 +36,95 @@ def digest_file(path: Path) -> str:
     return digest_bytes(path.read_bytes())
 
 
-def read_record(path: Path) -> dict:
+def is_within(path: Path, directory: Path) -> bool:
+    try:
+        path.relative_to(directory)
+        return True
+    except ValueError:
+        return False
+
+
+def managed_destination(target_dir: Path, name: str) -> Path:
+    if not AGENT_FILE_PATTERN.fullmatch(name) or Path(name).name != name:
+        raise ValueError(f"Unsafe managed agent filename in installation record: {name!r}")
+    destination = target_dir / name
+    if destination.parent.resolve() != target_dir.resolve():
+        raise ValueError(f"Managed agent path escapes target directory: {name!r}")
+    return destination
+
+
+def read_record(path: Path, codex_home: Path) -> dict:
     if not path.exists():
         return {"files": {}}
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
         raise ValueError(f"Invalid installation record: {path}")
+    if data.get("schema_version") != 1 or data.get("project") != "agent-engineering-team":
+        raise ValueError(f"Unexpected installation record owner or schema: {path}")
+    backup_root = (codex_home / BACKUP_DIR_NAME).resolve()
+    for name, metadata in data["files"].items():
+        managed_destination(codex_home / "agents", name)
+        hash_value = metadata.get("sha256") if isinstance(metadata, dict) else None
+        if not isinstance(hash_value, str) or not SHA256_PATTERN.fullmatch(hash_value):
+            raise ValueError(f"Invalid hash metadata for managed agent: {name!r}")
+        backup_value = metadata.get("backup")
+        if backup_value is None:
+            continue
+        if not isinstance(backup_value, str):
+            raise ValueError(f"Invalid backup metadata for managed agent: {name!r}")
+        backup = Path(backup_value)
+        resolved_backup = backup.resolve(strict=False)
+        if (
+            not backup.is_absolute()
+            or not is_within(resolved_backup, backup_root)
+            or resolved_backup.name != name
+        ):
+            raise ValueError(f"Backup path escapes managed backup directory: {backup_value!r}")
     return data
+
+
+@contextmanager
+def lifecycle_lock(codex_home: Path, timeout_seconds: float):
+    """Serialize multi-file lifecycle operations with an OS-released file lock."""
+    codex_home.mkdir(parents=True, exist_ok=True)
+    lock_path = codex_home / LOCK_NAME
+    handle = lock_path.open("a+b")
+    deadline = time.monotonic() + timeout_seconds
+    locked = False
+    try:
+        while not locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell() == 0:
+                        handle.write(b"0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for lifecycle lock: {lock_path}") from error
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
@@ -76,14 +164,14 @@ def source_agents() -> list[Path]:
 def install(codex_home: Path, *, dry_run: bool, replace: bool) -> int:
     target_dir = codex_home / "agents"
     record_path = codex_home / RECORD_NAME
-    old_record = read_record(record_path)
+    old_record = read_record(record_path, codex_home)
     old_files = old_record.get("files", {})
     agents = source_agents()
     source_names = {path.name for path in agents}
     conflicts: list[Path] = []
 
     for source in agents:
-        destination = target_dir / source.name
+        destination = managed_destination(target_dir, source.name)
         if not destination.exists() or digest_file(destination) == digest_file(source):
             continue
         prior = old_files.get(source.name)
@@ -97,11 +185,11 @@ def install(codex_home: Path, *, dry_run: bool, replace: bool) -> int:
         print("Refusing to overwrite unknown or user-modified files; review them and rerun with --replace.", file=sys.stderr)
         return 2
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     new_files: dict[str, dict[str, str | None]] = {}
 
     for source in agents:
-        destination = target_dir / source.name
+        destination = managed_destination(target_dir, source.name)
         source_data = source.read_bytes()
         source_hash = digest_bytes(source_data)
         prior = old_files.get(source.name, {})
@@ -125,7 +213,7 @@ def install(codex_home: Path, *, dry_run: bool, replace: bool) -> int:
 
     stale_names = sorted(set(old_files) - source_names)
     for name in stale_names:
-        destination = target_dir / name
+        destination = managed_destination(target_dir, name)
         prior = old_files[name]
         if destination.exists() and digest_file(destination) == prior.get("sha256"):
             print(f"remove stale managed agent: {destination}")
@@ -154,12 +242,12 @@ def status(codex_home: Path) -> int:
     if not record_path.exists():
         print("not installed")
         return 1
-    record = read_record(record_path)
+    record = read_record(record_path, codex_home)
     target_dir = codex_home / "agents"
     drift = False
     print(f"installed version: {record.get('version', 'unknown')}")
     for name, metadata in sorted(record["files"].items()):
-        destination = target_dir / name
+        destination = managed_destination(target_dir, name)
         if not destination.exists():
             state = "missing"
             drift = True
@@ -177,12 +265,12 @@ def uninstall(codex_home: Path, *, dry_run: bool) -> int:
     if not record_path.exists():
         print("not installed")
         return 0
-    record = read_record(record_path)
+    record = read_record(record_path, codex_home)
     target_dir = codex_home / "agents"
     unresolved: dict[str, dict] = {}
 
     for name, metadata in sorted(record["files"].items()):
-        destination = target_dir / name
+        destination = managed_destination(target_dir, name)
         if destination.exists() and digest_file(destination) != metadata.get("sha256"):
             print(f"preserve modified installed agent: {destination}", file=sys.stderr)
             unresolved[name] = metadata
@@ -222,25 +310,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--codex-home", type=Path, default=default_home, help="Codex home directory")
     parser.add_argument("--dry-run", action="store_true", help="print actions without changing files")
     parser.add_argument("--replace", action="store_true", help="back up and replace conflicting agent files")
+    parser.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=10.0,
+        help="seconds to wait for another lifecycle operation (default: 10)",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     codex_home = args.codex_home.expanduser().resolve()
-    if args.command == "install":
-        return install(codex_home, dry_run=args.dry_run, replace=args.replace)
-    if args.replace:
-        print("--replace is valid only with install", file=sys.stderr)
+    if args.lock_timeout < 0:
+        print("--lock-timeout must be non-negative", file=sys.stderr)
         return 2
-    if args.command == "status":
-        if args.dry_run:
-            print("--dry-run is not applicable to status", file=sys.stderr)
+    try:
+        if args.command == "install":
+            guard = nullcontext() if args.dry_run else lifecycle_lock(codex_home, args.lock_timeout)
+            with guard:
+                return install(codex_home, dry_run=args.dry_run, replace=args.replace)
+        if args.replace:
+            print("--replace is valid only with install", file=sys.stderr)
             return 2
-        return status(codex_home)
-    return uninstall(codex_home, dry_run=args.dry_run)
+        if args.command == "status":
+            if args.dry_run:
+                print("--dry-run is not applicable to status", file=sys.stderr)
+                return 2
+            return status(codex_home)
+        guard = nullcontext() if args.dry_run else lifecycle_lock(codex_home, args.lock_timeout)
+        with guard:
+            return uninstall(codex_home, dry_run=args.dry_run)
+    except (json.JSONDecodeError, TimeoutError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

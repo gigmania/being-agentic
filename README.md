@@ -91,7 +91,7 @@ Preview and remove only files still matching the managed installation record:
 ```sh
 python3 scripts/manage_agents.py uninstall --dry-run
 python3 scripts/manage_agents.py uninstall
-codex plugin remove agent-engineering-team
+codex plugin remove agent-engineering-team@agent-engineering-team-local
 ```
 
 The agent manager restores backups made during an explicit `--replace`. It
