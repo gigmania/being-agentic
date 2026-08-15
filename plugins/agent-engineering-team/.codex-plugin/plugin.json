@@ -1,0 +1,22 @@
+{
+  "name": "agent-engineering-team",
+  "version": "0.1.0",
+  "description": "Coordinate risk-based software engineering work with specialized agents and explicit quality gates.",
+  "author": {
+    "name": "Tyson Daugherty"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agent Engineering Team",
+    "shortDescription": "Risk-based multi-agent engineering workflows.",
+    "longDescription": "Coordinate feature, bug-fix, refactoring, security, review, release, and incident work with bounded specialist roles and evidence-based quality gates.",
+    "developerName": "Tyson Daugherty",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": [
+      "Coordinate this engineering task with the smallest adequate team.",
+      "Review this change using risk-based quality gates.",
+      "Plan and execute this fix with independent validation."
+    ]
+  }
+}

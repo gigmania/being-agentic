@@ -1,0 +1,4 @@
+interface:
+  display_name: "Engineering Team Orchestrator"
+  short_description: "Coordinate risk-based engineering workflows"
+  default_prompt: "Use $orchestrate-engineering-work to coordinate this engineering task with risk-based roles and quality gates."

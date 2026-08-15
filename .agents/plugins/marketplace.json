@@ -1,0 +1,20 @@
+{
+  "name": "agent-engineering-team-local",
+  "interface": {
+    "displayName": "Agent Engineering Team Local"
+  },
+  "plugins": [
+    {
+      "name": "agent-engineering-team",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agent-engineering-team"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
